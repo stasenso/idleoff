@@ -24,9 +24,12 @@ impl Store {
         })
     }
 
-    pub fn load(&self) -> io::Result<Settings> {
+    pub fn load(&self, autorun_default: bool) -> io::Result<Settings> {
         let Some(bytes) = Key::open(ROOT)?.binary::<20>("Configuration")? else {
-            return Ok(Settings::default());
+            return Ok(Settings {
+                autorun: autorun_default,
+                ..Settings::default()
+            });
         };
         let words: [u32; 5] = std::array::from_fn(|i| {
             u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())

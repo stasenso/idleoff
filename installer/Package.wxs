@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <?define IdleOffUpgradeCode = "0473168C-7E2D-45D2-9C82-A8FF0E41C33A" ?>
+  <Package Name="IdleOff" Manufacturer="IdleOff contributors" Language="1033"
+           Version="$(var.ProductVersion)" UpgradeCode="$(var.IdleOffUpgradeCode)"
+           Scope="perMachine" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of IdleOff is already installed." />
+    <Upgrade Id="$(var.IdleOffUpgradeCode)">
+      <UpgradeVersion Minimum="$(var.ProductVersion)" IncludeMinimum="yes"
+                      Maximum="$(var.ProductVersion)" IncludeMaximum="yes"
+                      OnlyDetect="yes" Property="SAMEIDLEOFFVERSION" />
+    </Upgrade>
+    <MediaTemplate EmbedCab="yes" />
+
+    <Launch Condition="Installed OR (VersionNT64 AND MsiNTProductType = 1 AND WINDOWSMAJORVERSION = &quot;#10&quot;)"
+            Message="IdleOff requires Windows 10 or 11 x64." />
+    <Launch Condition="Installed OR NOT LEGACYIDLEOFF"
+            Message="A command-line installation of IdleOff is present. Remove it with --uninstall --keep-settings before installing the MSI." />
+    <Launch Condition="Installed OR NOT SAMEIDLEOFFVERSION"
+            Message="This version of IdleOff is already installed. Use the original MSI or uninstall the installed version first." />
+
+    <Property Id="LEGACYIDLEOFF" Secure="yes">
+      <RegistrySearch Id="FindLegacyIdleOff" Root="HKLM"
+                      Key="SYSTEM\CurrentControlSet\Services\IdleOff" Name="ImagePath"
+                      Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="WINDOWSMAJORVERSION" Secure="yes">
+      <RegistrySearch Id="ReadWindowsMajorVersion" Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentMajorVersionNumber"
+                      Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="PREVIOUSINSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="FindInstallFolder" Root="HKLM" Key="SOFTWARE\IdleOff\Installer"
+                      Name="InstallFolder" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" Before="CostFinalize"
+                 Condition="PREVIOUSINSTALLFOLDER AND NOT INSTALLFOLDER" />
+
+    <Binary Id="IdleOffInstaller" SourceFile="$(var.InstallerAction)" />
+    <CustomAction Id="ValidateInstallDirectory" BinaryRef="IdleOffInstaller"
+                  DllEntry="ValidateInstallDirectory" Execute="deferred" Impersonate="no" Return="check" />
+    <SetProperty Id="ValidateInstallDirectory" Value="[INSTALLFOLDER]"
+                 Before="ValidateInstallDirectory" Sequence="execute" />
+    <InstallExecuteSequence>
+      <Custom Action="ValidateInstallDirectory" Before="StopServices"
+              Condition="NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <Custom Action="Wix4CloseApplications_$(sys.BUILDARCHSHORT)" After="StopServices"
+              Condition="Installed" />
+    </InstallExecuteSequence>
+
+    <Icon Id="IdleOff.ico" SourceFile="resources/IdleOff.ico" />
+    <Property Id="ARPPRODUCTICON" Value="IdleOff.ico" />
+    <Property Id="ARPINSTALLLOCATION" Secure="yes" />
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize"
+                 Sequence="execute" />
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
+    <WixVariable Id="WixUIBannerBmp" Value="resources/Banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="resources/Dialog.bmp" />
+
+    <!-- Restart Manager closes the tray using WM_ENDSESSION. The Util action covers
+         tray instances still running in other sessions when files must be removed. -->
+    <util:CloseApplication Id="CloseIdleOffTray" Target="idleoff-tray.exe" Condition="Installed"
+                           EndSessionMessage="yes" ElevatedEndSessionMessage="yes"
+                           Timeout="5" TerminateProcess="0" RebootPrompt="no" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="IdleOff">
+        <Component Id="InstallDirectory" Guid="*">
+          <CreateFolder>
+            <PermissionEx Sddl="O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)" />
+          </CreateFolder>
+          <RegistryValue Root="HKLM" Key="SOFTWARE\IdleOff\Installer" Name="InstallFolder"
+                         Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        </Component>
+        <Component Id="IdleOffService" Guid="*">
+          <File Id="ServiceExe" Source="$(var.BinDir)/idleoff-service.exe" KeyPath="yes" />
+          <ServiceInstall Id="InstallIdleOffService" Name="IdleOffService" DisplayName="IdleOff"
+                          Description="Automatically shuts down the computer after user inactivity."
+                          Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes"
+                          Account="LocalSystem" Arguments="--msi">
+            <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart"
+                                ThirdFailureActionType="restart" RestartServiceDelayInSeconds="5"
+                                ResetPeriodInDays="1" />
+          </ServiceInstall>
+          <ServiceControl Id="ControlIdleOffService" Name="IdleOffService"
+                          Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+          <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\IdleOff"
+                       ForceDeleteOnUninstall="yes">
+            <RegistryValue Name="EventMessageFile" Type="string" Value="[#ServiceExe]" />
+            <RegistryValue Name="TypesSupported" Type="integer" Value="7" />
+          </RegistryKey>
+        </Component>
+        <Component Id="IdleOffAgent" Guid="*">
+          <File Id="AgentExe" Source="$(var.BinDir)/idleoff-agent.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="IdleOffTray" Guid="*">
+          <File Id="TrayExe" Source="$(var.BinDir)/idleoff-tray.exe" KeyPath="yes">
+            <Shortcut Id="IdleOffShortcut" Directory="ProgramMenuFolder" Name="IdleOff"
+                      Description="IdleOff tray interface" Advertise="yes"
+                      WorkingDirectory="INSTALLFOLDER" Icon="IdleOff.ico" />
+          </File>
+        </Component>
+        <Component Id="LicenseFile" Guid="*">
+          <File Id="LicenseText" Source="../LICENSE" Name="LICENSE.txt" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="IdleOff" Title="IdleOff" Level="1" AllowAbsent="no" AllowAdvertise="no">
+      <ComponentRef Id="InstallDirectory" />
+      <ComponentRef Id="IdleOffService" />
+      <ComponentRef Id="IdleOffAgent" />
+      <ComponentRef Id="IdleOffTray" />
+      <ComponentRef Id="LicenseFile" />
+    </Feature>
+  </Package>
+</Wix>

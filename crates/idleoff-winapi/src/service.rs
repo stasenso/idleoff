@@ -160,6 +160,14 @@ pub fn server_pid(name: &str) -> io::Result<u32> {
     }
 }
 
+pub fn installed_name<'a>(name: &'a str, legacy: &'a str) -> io::Result<&'a str> {
+    match open(name, QUERY) {
+        Ok(_) => Ok(name),
+        Err(error) if error.raw_os_error() == Some(1060) => Ok(legacy),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn install(name: &str, image: &str) -> io::Result<()> {
     let scm = manager(3)?;
     let name = wide(name);

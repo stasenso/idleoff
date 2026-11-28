@@ -5,6 +5,8 @@ use std::{cell::RefCell, io, mem, ptr};
 mod art;
 
 const WM_CLOSE: u32 = 0x0010;
+const WM_ENDSESSION: u32 = 0x0016;
+const ENDSESSION_CLOSEAPP: isize = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_NCDESTROY: u32 = 0x0082;
@@ -246,6 +248,7 @@ pub enum Event {
     Tick,
     Command(u16),
     Close,
+    EndSession,
     Destroy,
     Dpi { x: i32, y: i32 },
     TrayMenu { x: i32, y: i32 },
@@ -279,6 +282,9 @@ unsafe extern "system" fn window_proc(
         WM_TIMER => Some(Event::Tick),
         WM_COMMAND if lparam == 0 || (wparam >> 16) == 0 => Some(Event::Command(wparam as u16)),
         WM_CLOSE => Some(Event::Close),
+        WM_ENDSESSION if wparam != 0 && lparam & ENDSESSION_CLOSEAPP != 0 => {
+            Some(Event::EndSession)
+        }
         WM_DESTROY => Some(Event::Destroy),
         WM_DPICHANGED if lparam != 0 => {
             let rect = unsafe { &*(lparam as *const Rect) };

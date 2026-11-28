@@ -2,7 +2,7 @@
 
 use idleoff_common::{
     config::{Config, MAX_IDLE_SECONDS},
-    protocol::{Failure, Mode, Pause, Reply, Request, Status, PIPE, SERVICE},
+    protocol::{Failure, Mode, Pause, Reply, Request, Status, LEGACY_SERVICE, PIPE, SERVICE},
 };
 use idleoff_winapi::{
     gui::{self, App, Control, ControlType, Event, Font, IconColor, Menu, TrayIcon, Window},
@@ -228,6 +228,7 @@ impl App for Tray {
                 self.refresh(window);
             }
             Event::TrayMenu { x, y } => self.menu(window, x, y)?,
+            Event::EndSession => window.quit(),
             Event::Close | Event::Command(2) => window.hide(),
             Event::Command(1) => self.save_settings(window),
             Event::Destroy => {
@@ -241,7 +242,8 @@ impl App for Tray {
 
 fn exchange(request: Request) -> io::Result<Reply> {
     let result = (|| {
-        let mut client = pipe::Client::connect(PIPE, service::server_pid(SERVICE)?)?;
+        let name = service::installed_name(SERVICE, LEGACY_SERVICE)?;
+        let mut client = pipe::Client::connect(PIPE, service::server_pid(name)?)?;
         let mut stream = client.stream();
         request.write(&mut stream)?;
         Reply::read(&mut stream, request.command())

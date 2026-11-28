@@ -4,7 +4,7 @@ mod store;
 
 use idleoff_common::{
     config::{Config, MAX_IDLE_SECONDS},
-    protocol::{Reply, Request, PIPE, SERVICE},
+    protocol::{Reply, Request, LEGACY_SERVICE, PIPE, SERVICE},
 };
 use idleoff_winapi::{eventlog, pipe, process, registry::Key, security, service};
 use std::{
@@ -19,7 +19,7 @@ const BINARIES: [&str; 3] = [
     "idleoff-agent.exe",
     "idleoff-tray.exe",
 ];
-const USAGE: &str = "IdleOff\n  --install [--dry-run] [--idle-seconds N]\n  --uninstall\n  --start\n  --stop\n  --status";
+const USAGE: &str = "IdleOff\n  --install [--dry-run] [--idle-seconds N]\n  --uninstall [--keep-settings]\n  --start\n  --stop\n  --status";
 
 fn main() {
     if let Err(error) = entry() {
@@ -31,23 +31,29 @@ fn main() {
 fn entry() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
-        [] => runtime::dispatch(false),
-        [arg] if arg == "--dry-run" => runtime::dispatch(true),
+        [] => runtime::dispatch(LEGACY_SERVICE, false),
+        [arg] if arg == "--dry-run" => runtime::dispatch(LEGACY_SERVICE, true),
+        [arg] if arg == "--msi" => runtime::dispatch(SERVICE, false),
         [arg] if arg == "--help" || arg == "-h" => {
             println!("{USAGE}");
             Ok(())
         }
-        [arg] if arg == "--start" => service::start(SERVICE),
-        [arg] if arg == "--stop" => service::stop(SERVICE),
+        [arg] if arg == "--start" => {
+            service::start(service::installed_name(SERVICE, LEGACY_SERVICE)?)
+        }
+        [arg] if arg == "--stop" => {
+            service::stop(service::installed_name(SERVICE, LEGACY_SERVICE)?)
+        }
         [arg] if arg == "--status" => {
-            let state = match service::state(SERVICE) {
+            let name = service::installed_name(SERVICE, LEGACY_SERVICE)?;
+            let state = match service::state(name) {
                 Ok(state) => state,
                 Err(error) if error.raw_os_error() == Some(1060) => "not installed",
                 Err(error) => return Err(error),
             };
             println!("IdleOff: {state}");
             if state == "running" {
-                let mut client = pipe::Client::connect(PIPE, service::server_pid(SERVICE)?)?;
+                let mut client = pipe::Client::connect(PIPE, service::server_pid(name)?)?;
                 let mut stream = client.stream();
                 Request::GetStatus.write(&mut stream)?;
                 if let Reply::Status(status) =
@@ -58,7 +64,8 @@ fn entry() -> io::Result<()> {
             }
             Ok(())
         }
-        [arg] if arg == "--uninstall" => uninstall(),
+        [arg] if arg == "--uninstall" => uninstall(false),
+        [arg, option] if arg == "--uninstall" && option == "--keep-settings" => uninstall(true),
         [arg, options @ ..] if arg == "--install" => parse_install(options),
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE)),
     }
@@ -93,12 +100,13 @@ fn parse_install(mut options: &[String]) -> io::Result<()> {
 }
 
 fn install_path() -> io::Result<PathBuf> {
-    Ok(process::program_files()?.join(SERVICE))
+    Ok(process::program_files()?.join("IdleOff"))
 }
 
 fn install(dry_run: bool, idle: Option<u32>) -> io::Result<()> {
     security::require_admin()?;
-    match service::state(SERVICE) {
+    let name = service::installed_name(SERVICE, LEGACY_SERVICE)?;
+    match service::state(name) {
         Err(error) if error.raw_os_error() == Some(1060) => {}
         Err(error) => return Err(error),
         Ok(_) => {
@@ -170,7 +178,7 @@ fn install_files(
         "\"{service_image}\"{}",
         if dry_run { " --dry-run" } else { "" }
     );
-    service::install(SERVICE, &image)
+    service::install(LEGACY_SERVICE, &image)
 }
 
 fn install_executable(from: &Path, to: &Path) -> io::Result<()> {
@@ -181,8 +189,13 @@ fn install_executable(from: &Path, to: &Path) -> io::Result<()> {
     output.sync_all()
 }
 
-fn uninstall() -> io::Result<()> {
+fn uninstall(keep_settings: bool) -> io::Result<()> {
     security::require_admin()?;
+    if service::installed_name(SERVICE, LEGACY_SERVICE)? == SERVICE {
+        return Err(io::Error::other(
+            "Use Windows Installer to remove the MSI installation of IdleOff",
+        ));
+    }
     let dir = install_path()?;
     match fs::symlink_metadata(&dir) {
         Ok(metadata) if metadata.is_dir() && metadata.file_attributes() & 0x400 == 0 => {}
@@ -194,14 +207,16 @@ fn uninstall() -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    match service::uninstall(SERVICE) {
+    match service::uninstall(LEGACY_SERVICE) {
         Ok(()) => {}
         Err(error) if error.raw_os_error() == Some(1060) => {}
         Err(error) => return Err(error),
     }
     let images: Vec<_> = BINARIES[1..].iter().map(|name| dir.join(name)).collect();
     process::terminate_images(&images)?;
-    Key::remove(store::ROOT)?;
+    if !keep_settings {
+        Key::remove(store::ROOT)?;
+    }
     Key::remove(eventlog::SOURCE_KEY)?;
     let installed = dir.join(BINARIES[0]);
     let called_from_install = process::same_path(&env::current_exe()?, &installed);

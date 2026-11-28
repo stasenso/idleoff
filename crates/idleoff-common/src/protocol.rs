@@ -2,7 +2,8 @@ use crate::config::Config;
 use std::io::{self, Read, Write};
 
 pub const PIPE: &str = r"\\.\pipe\IdleOff";
-pub const SERVICE: &str = "IdleOff";
+pub const SERVICE: &str = "IdleOffService";
+pub const LEGACY_SERVICE: &str = "IdleOff";
 const VERSION: u16 = 1;
 const RESPONSE: u16 = 0x8000;
 const HEADER: usize = 12;

@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use idleoff_common::{
-    protocol::{Mode, Reply, Request, PIPE, SERVICE},
+    protocol::{Mode, Reply, Request, LEGACY_SERVICE, PIPE, SERVICE},
     time::InputClock,
 };
 use idleoff_winapi::{
@@ -97,7 +97,8 @@ impl App for Agent {
 }
 
 fn exchange(request: Request) -> io::Result<Reply> {
-    let mut client = pipe::Client::connect(PIPE, service::server_pid(SERVICE)?)?;
+    let name = service::installed_name(SERVICE, LEGACY_SERVICE)?;
+    let mut client = pipe::Client::connect(PIPE, service::server_pid(name)?)?;
     let mut stream = client.stream();
     request.write(&mut stream)?;
     Reply::read(&mut stream, request.command())

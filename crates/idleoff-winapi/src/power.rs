@@ -10,6 +10,22 @@ struct LastInput {
 #[link(name = "kernel32")]
 extern "system" {
     fn QueryUnbiasedInterruptTime(time: *mut u64) -> i32;
+    fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> Raw;
+    fn WaitForSingleObject(handle: Raw, millis: u32) -> u32;
+    fn ReleaseMutex(handle: Raw) -> i32;
+}
+
+pub fn installer_busy() -> bool {
+    // The installer owns this mutex throughout its execute sequence.
+    let name = wide(r"Global\_MSIExecute");
+    let mutex = match Handle::new(unsafe { OpenMutexW(0x0010_0001, 0, name.as_ptr()) }) {
+        Ok(mutex) => mutex,
+        Err(error) => return error.raw_os_error() != Some(2),
+    };
+    match unsafe { WaitForSingleObject(mutex.raw(), 0) } {
+        0 | 0x80 => unsafe { ReleaseMutex(mutex.raw()) == 0 },
+        _ => true,
+    }
 }
 
 #[link(name = "user32")]

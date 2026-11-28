@@ -22,7 +22,7 @@ const AGENT_START_MS: u64 = 10_000;
 const RETRY_MS: u64 = 5_000;
 
 static EVENTS: OnceLock<mpsc::Sender<Event>> = OnceLock::new();
-static DRY_RUN: OnceLock<bool> = OnceLock::new();
+static SERVICE_MODE: OnceLock<(&str, bool)> = OnceLock::new();
 
 enum Event {
     Control(service::Control),
@@ -30,11 +30,11 @@ enum Event {
     PipeFailure(io::Error),
 }
 
-pub fn dispatch(dry_run: bool) -> io::Result<()> {
-    DRY_RUN
-        .set(dry_run)
+pub fn dispatch(name: &'static str, dry_run: bool) -> io::Result<()> {
+    SERVICE_MODE
+        .set((name, dry_run))
         .map_err(|_| io::Error::other("IdleOff already initialized"))?;
-    service::dispatch(SERVICE, run, |control| {
+    service::dispatch(name, run, |control| {
         if let Some(events) = EVENTS.get() {
             let _ = events.send(Event::Control(control));
         }
@@ -155,13 +155,15 @@ struct Runtime {
 }
 
 fn run(status: service::StatusHandle) -> io::Result<()> {
-    let log = Log::open(SERVICE)?;
+    let log = Log::open("IdleOff")?;
     let (events, receive) = mpsc::channel();
     EVENTS
         .set(events.clone())
         .map_err(|_| io::Error::other("IdleOff controls already initialized"))?;
-    let dry_run = DRY_RUN.get().copied().unwrap_or(false);
-    let mut runtime = Runtime::new(log, dry_run)?;
+    let &(name, dry_run) = SERVICE_MODE
+        .get()
+        .expect("service mode is initialized before dispatch");
+    let mut runtime = Runtime::new(log, dry_run, name == SERVICE)?;
     let pipes = Pipes::start(&events).inspect_err(|error| runtime.error("start IPC", error))?;
     status
         .running()
@@ -185,10 +187,10 @@ fn run(status: service::StatusHandle) -> io::Result<()> {
 }
 
 impl Runtime {
-    fn new(log: Log, dry_run: bool) -> io::Result<Self> {
+    fn new(log: Log, dry_run: bool, msi_install: bool) -> io::Result<Self> {
         let setup = (|| {
             let store = Store::open()?;
-            let settings = store.load()?;
+            let settings = store.load(msi_install)?;
             let now = power::tick_count();
             let awake = power::awake_millis()?;
             let pause = store.runtime(PAUSE)?;
@@ -574,6 +576,9 @@ impl Runtime {
     }
 
     fn drive(&mut self, now: u64) {
+        if power::installer_busy() {
+            self.monitor.reset(now);
+        }
         let blocked = self.monitor.blocked(now);
         if blocked != self.blocked {
             self.blocked = blocked;
@@ -615,6 +620,10 @@ impl Runtime {
         // Recheck membership immediately before taking an action with system-wide effects.
         self.inventory(power::tick_count());
         let now = power::tick_count();
+        if power::installer_busy() {
+            self.monitor.reset(now);
+            return;
+        }
         if self.monitor.action(now) != Some(Action::Start) {
             return;
         }
