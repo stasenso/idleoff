@@ -1,0 +1,11 @@
+[package]
+name = "idleoff-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "../../resources/build.rs"
+
+[dependencies]
+idleoff-common.workspace = true
+idleoff-winapi.workspace = true
