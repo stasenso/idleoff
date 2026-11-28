@@ -1,9 +1,9 @@
 use crate::{
-    model::{Action, Blocked, Monitor, FRESH_MS, GRACE_SECONDS},
+    model::{Action, Blocked, Monitor, FRESH_MS},
     store::{Settings, Store},
 };
 use idleoff_common::protocol::{Failure, Mode, Reply, Request, PIPE, SERVICE};
-use idleoff_winapi::{eventlog::Log, pipe, power, process, service, session};
+use idleoff_winapi::{eventlog::Log, pipe, power, process, service, session, timezone::TimeZone};
 use std::{
     collections::BTreeMap,
     env, io,
@@ -151,6 +151,7 @@ struct Runtime {
     next_inventory: u64,
     next_maintenance: u64,
     clock_check: (u64, u64),
+    time_zone: TimeZone,
     abort_retry_at: u64,
 }
 
@@ -222,11 +223,13 @@ impl Runtime {
                 pause,
                 directory,
                 process::Job::kill_on_close()?,
+                TimeZone::current()?,
             ))
         })();
-        let (store, settings, now, awake, pause, directory, job) = setup.inspect_err(|error| {
-            log.error(&format!("Service initialization failed: {error}"));
-        })?;
+        let (store, settings, now, awake, pause, directory, job, time_zone) =
+            setup.inspect_err(|error| {
+                log.error(&format!("Service initialization failed: {error}"));
+            })?;
         Ok(Self {
             log,
             store,
@@ -240,6 +243,7 @@ impl Runtime {
             next_inventory: now,
             next_maintenance: now,
             clock_check: (now, awake),
+            time_zone,
             abort_retry_at: 0,
         })
     }
@@ -266,6 +270,7 @@ impl Runtime {
                         continue;
                     }
                     let now = power::tick_count();
+                    self.refresh_window(now);
                     // New activity and cancellation are applied before evaluating any deadline.
                     let result = self.request(request, peer, now);
                     self.drive(now);
@@ -296,11 +301,13 @@ impl Runtime {
             }
             service::Control::Stop => return,
         }
+        self.refresh_window(now);
         self.drive(now);
         self.next_maintenance = now;
     }
 
     fn maintain(&mut self, now: u64) {
+        self.refresh_window(now);
         match power::awake_millis() {
             Ok(awake) => {
                 let (previous, awake_previous) = self.clock_check;
@@ -337,6 +344,22 @@ impl Runtime {
         self.reap_agents(now);
         self.drive(now);
         self.launch_apps(now);
+    }
+
+    fn refresh_window(&mut self, now: u64) -> Option<u64> {
+        let local = self
+            .time_zone
+            .local_millis()
+            .inspect_err(|error| {
+                if self.blocked != Some(Blocked::Clock) {
+                    self.error("Read local time in the service startup time zone", error);
+                }
+            })
+            .ok();
+        if self.monitor.update_window(local, now) {
+            self.next_maintenance = now;
+        }
+        local
     }
 
     fn inventory(&mut self, now: u64) {
@@ -392,23 +415,28 @@ impl Runtime {
     }
 
     fn reap_agents(&mut self, now: u64) {
+        let in_window = self.monitor.in_window(now);
         let mut stopped = Vec::new();
         for (&id, entry) in &mut self.agents {
             let Some(agent) = &entry.agent else {
                 continue;
             };
-            let reason = match agent.child.exited() {
-                Ok(true) => Some("process exited"),
-                Ok(false)
-                    if now.saturating_sub(agent.started) > AGENT_START_MS
-                        && self.monitor.agent_stale(id, now) =>
-                {
-                    Some("heartbeat timed out")
-                }
-                Ok(false) => None,
-                Err(error) => {
-                    self.log.error(&format!("Query agent {id}: {error}"));
-                    Some("process status unavailable")
+            let reason = if !in_window {
+                Some("monitoring window is closed")
+            } else {
+                match agent.child.exited() {
+                    Ok(true) => Some("process exited"),
+                    Ok(false)
+                        if now.saturating_sub(agent.started) > AGENT_START_MS
+                            && self.monitor.agent_stale(id, now) =>
+                    {
+                        Some("heartbeat timed out")
+                    }
+                    Ok(false) => None,
+                    Err(error) => {
+                        self.log.error(&format!("Query agent {id}: {error}"));
+                        Some("process status unavailable")
+                    }
                 }
             };
             if let Some(reason) = reason {
@@ -438,7 +466,10 @@ impl Runtime {
             return;
         }
         for (&id, entry) in &mut self.agents {
-            if entry.agent.is_none() && now >= entry.retry_at {
+            if entry.agent.is_none()
+                && now >= entry.retry_at
+                && self.monitor.in_window(power::tick_count())
+            {
                 match process::launch(id, &self.agent_path, Some(&self.job)) {
                     Ok(child) => {
                         entry.agent = Some(Agent {
@@ -530,6 +561,7 @@ impl Runtime {
         self.monitor.config = settings.config;
         if config_changed {
             self.monitor.reset(now);
+            self.refresh_window(now);
         }
         self.log.info(&format!(
             "Configuration changed: {:?}, tray autostart={}",
@@ -582,21 +614,22 @@ impl Runtime {
         let blocked = self.monitor.blocked(now);
         if blocked != self.blocked {
             self.blocked = blocked;
-            if let Some(blocked) = blocked {
-                self.log.warn(match blocked {
-                    Blocked::Sleeping => "Shutdown blocked: Windows is suspending",
-                    Blocked::SessionInventory => {
-                        "Shutdown blocked: session inventory is unavailable"
-                    }
-                    Blocked::Agent => {
-                        "Shutdown blocked: waiting for fresh activity from a session agent"
-                    }
-                    Blocked::NoLogin => {
-                        "Shutdown blocked: no logged-on user and unattended shutdown is disabled"
-                    }
-                });
-            } else {
-                self.log.info("Monitoring conditions restored");
+            match blocked {
+                Some(Blocked::OutsideSchedule) => self.log.info("Outside monitoring window"),
+                Some(Blocked::Clock) => {
+                    self.log.warn("Shutdown blocked: local time is unavailable")
+                }
+                Some(Blocked::Sleeping) => self.log.warn("Shutdown blocked: Windows is suspending"),
+                Some(Blocked::SessionInventory) => self
+                    .log
+                    .warn("Shutdown blocked: session inventory is unavailable"),
+                Some(Blocked::Agent) => self
+                    .log
+                    .warn("Shutdown blocked: waiting for fresh activity from a session agent"),
+                Some(Blocked::NoLogin) => self.log.warn(
+                    "Shutdown blocked: no logged-on user and unattended shutdown is disabled",
+                ),
+                None => self.log.info("Monitoring conditions restored"),
             }
         }
         match self.monitor.action(now) {
@@ -620,10 +653,7 @@ impl Runtime {
         // Recheck membership immediately before taking an action with system-wide effects.
         self.inventory(power::tick_count());
         let now = power::tick_count();
-        if power::installer_busy() {
-            self.monitor.reset(now);
-            return;
-        }
+        self.refresh_window(now);
         if self.monitor.action(now) != Some(Action::Start) {
             return;
         }
@@ -636,18 +666,43 @@ impl Runtime {
             self.monitor.reset(now);
             return;
         }
-        let grace = if self.settings.config.warning_enabled {
-            GRACE_SECONDS
-        } else {
-            0
+        if !self.monitor.dry_run {
+            if let Err(error) = power::enable_shutdown() {
+                self.error("Enable shutdown privilege", &error);
+                self.monitor.failed(power::tick_count());
+                return;
+            }
+        }
+        let grace = self.monitor.grace_seconds();
+        let now = power::tick_count();
+        let Some(local) = self.refresh_window(now) else {
+            return;
         };
+        if self.monitor.action(now) != Some(Action::Start) {
+            return;
+        }
+        // Check the projected civil time too, in case DST skips the end of the window.
+        if grace != 0 {
+            let schedule = self.settings.config.schedule;
+            let future = self
+                .time_zone
+                .local_millis_after(grace)
+                .inspect_err(|error| self.error("Project local time at shutdown", error))
+                .ok();
+            if future.and_then(|time| schedule.window_at(time)) != schedule.window_at(local) {
+                return;
+            }
+        }
+        if power::installer_busy() {
+            self.monitor.reset(now);
+            return;
+        }
         let result = if self.monitor.dry_run {
             self.log
                 .info("Dry-run: would initiate automatic shutdown due to inactivity");
             Ok(())
         } else {
-            power::enable_shutdown()
-                .and_then(|_| power::initiate_shutdown(grace, self.settings.config.force))
+            power::initiate_shutdown(grace, self.settings.config.force)
         };
         if let Err(error) = result {
             self.error("Initiate automatic shutdown", &error);
@@ -663,6 +718,13 @@ impl Runtime {
                 self.abort(now);
             } else {
                 self.log.info("Automatic shutdown initiated");
+            }
+        }
+        if grace != 0 {
+            let now = power::tick_count();
+            self.refresh_window(now);
+            if self.monitor.action(now) == Some(Action::Abort) {
+                self.abort(now);
             }
         }
     }

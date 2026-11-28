@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use idleoff_common::{
-    config::{Config, MAX_IDLE_SECONDS},
+    config::{Config, Schedule, MAX_IDLE_SECONDS},
     protocol::{Failure, Mode, Pause, Reply, Request, Status, LEGACY_SERVICE, PIPE, SERVICE},
 };
 use idleoff_winapi::{
@@ -55,18 +55,18 @@ impl Tray {
         let color = match self.status.map(|s| s.mode) {
             None => IconColor::Disconnected,
             Some(Mode::Active) => IconColor::Green,
-            Some(Mode::Disabled) => IconColor::Gray,
+            Some(Mode::Disabled | Mode::OutsideSchedule) => IconColor::Gray,
             Some(Mode::Paused | Mode::Waiting) => IconColor::Yellow,
             Some(Mode::Warning | Mode::ShuttingDown) => IconColor::Red,
         };
-        let tip = match self.status.and_then(|s| s.remaining_seconds) {
-            Some(remaining) => format!(
-                "IdleOff — {}\nДо выключения {}",
-                mode(self.status),
-                duration(Some(remaining))
-            ),
-            None => format!("IdleOff — {}", mode(self.status)),
-        };
+        let mut tip = format!("IdleOff — {}", mode(self.status));
+        if let Some(status) = self.status {
+            if let Some(remaining) = status.remaining_seconds {
+                tip.push_str(&format!("\nДо выключения {}", duration(Some(remaining))));
+            } else if status.mode == Mode::OutsideSchedule {
+                tip.push_str(&format!("\nПериод {}", format_schedule(status.schedule)));
+            }
+        }
         if let Some(icon) = &mut self.icon {
             if icon.update(color, &tip).is_ok() {
                 return;
@@ -84,6 +84,14 @@ impl Tray {
         let running = status.is_some();
         let enabled = status.is_some_and(|s| s.enabled);
         menu.item(0, &format!("IdleOff — {}", mode(status)), false, false)?;
+        if let Some(status) = status {
+            menu.item(
+                0,
+                &format!("Период мониторинга  {}", format_schedule(status.schedule)),
+                false,
+                false,
+            )?;
+        }
         menu.item(
             0,
             &format!(
@@ -186,7 +194,7 @@ impl Tray {
                 if let Some(settings) = &mut self.settings {
                     settings.load(config, autorun)?;
                     window.show(true);
-                    settings.idle.focus();
+                    settings.start.focus();
                 }
             }
             Ok(_) => window.message("IdleOff", "Неожиданный ответ службы.", true),
@@ -274,6 +282,7 @@ fn mode(status: Option<Status>) -> String {
         Mode::Waiting => "ожидание данных или готовности Windows",
         Mode::Warning => "предстоящее выключение",
         Mode::ShuttingDown => "выключение запрошено",
+        Mode::OutsideSchedule => "вне времени мониторинга",
     };
     if dry_run {
         format!("{title} (диагностика)")
@@ -301,6 +310,11 @@ fn duration(seconds: Option<u32>) -> String {
 }
 
 struct Settings {
+    start_label: Control,
+    start: Control,
+    end_label: Control,
+    end: Control,
+    zone: Control,
     idle_label: Control,
     idle: Control,
     warn_label: Control,
@@ -317,6 +331,15 @@ struct Settings {
 impl Settings {
     fn new(window: Window) -> io::Result<Self> {
         let mut settings = Self {
+            start_label: window.control(ControlType::Label, "Начало мониторинга, ЧЧ:ММ", 0)?,
+            start: window.control(ControlType::Edit, "", 106)?,
+            end_label: window.control(ControlType::Label, "Окончание мониторинга, ЧЧ:ММ", 0)?,
+            end: window.control(ControlType::Edit, "", 107)?,
+            zone: window.control(
+                ControlType::Label,
+                "Часовой пояс Windows при запуске службы.",
+                0,
+            )?,
             idle_label: window.control(ControlType::Label, "Время бездействия, мин", 0)?,
             idle: window.control(ControlType::Edit, "", 100)?,
             warn_label: window.control(ControlType::Label, "Время предупреждения, с", 0)?,
@@ -347,18 +370,23 @@ impl Settings {
 
     fn layout(&mut self, window: Window, at: Option<(i32, i32)>) -> io::Result<()> {
         let font = Font::new(window)?;
-        window.resize(438, 258, at)?;
+        window.resize(438, 366, at)?;
         for (control, x, y, w, h) in [
-            (self.idle_label, 18, 22, 282, 20),
-            (self.idle, 318, 18, 102, 26),
-            (self.warn_label, 18, 58, 282, 20),
-            (self.warn_seconds, 318, 54, 102, 26),
-            (self.warning, 18, 94, 402, 22),
-            (self.force, 18, 122, 402, 22),
-            (self.unattended, 18, 150, 402, 22),
-            (self.autorun, 18, 178, 402, 22),
-            (self.save, 198, 214, 106, 30),
-            (self.cancel, 314, 214, 106, 30),
+            (self.start_label, 18, 22, 282, 20),
+            (self.start, 318, 18, 102, 26),
+            (self.end_label, 18, 58, 282, 20),
+            (self.end, 318, 54, 102, 26),
+            (self.zone, 18, 88, 402, 20),
+            (self.idle_label, 18, 130, 282, 20),
+            (self.idle, 318, 126, 102, 26),
+            (self.warn_label, 18, 166, 282, 20),
+            (self.warn_seconds, 318, 162, 102, 26),
+            (self.warning, 18, 202, 402, 22),
+            (self.force, 18, 230, 402, 22),
+            (self.unattended, 18, 258, 402, 22),
+            (self.autorun, 18, 286, 402, 22),
+            (self.save, 198, 322, 106, 30),
+            (self.cancel, 314, 322, 106, 30),
         ] {
             control.layout(&font, x, y, w, h)?;
         }
@@ -367,6 +395,9 @@ impl Settings {
     }
 
     fn load(&mut self, config: Config, autorun: bool) -> io::Result<()> {
+        let [start, end] = config.schedule.minutes();
+        self.start.set_text(&format_clock_time(start))?;
+        self.end.set_text(&format_clock_time(end))?;
         let value = format!("{:.6}", f64::from(config.idle_seconds) / 60.0);
         self.idle
             .set_text(value.trim_end_matches('0').trim_end_matches('.'))?;
@@ -380,6 +411,12 @@ impl Settings {
     }
 
     fn request(&self) -> Result<Request, &'static str> {
+        let start = parse_clock_time(&self.start.text())
+            .ok_or("Введите начало мониторинга в формате ЧЧ:ММ, например 22:00.")?;
+        let end = parse_clock_time(&self.end.text())
+            .ok_or("Введите окончание мониторинга в формате ЧЧ:ММ, например 07:00.")?;
+        let schedule = Schedule::new(start, end)
+            .ok_or("Начало и окончание мониторинга должны различаться.")?;
         let idle_seconds = minutes(&self.idle.text())
             .ok_or("Введите время бездействия от 1 секунды до 10 080 минут.")?;
         let warning_seconds = self
@@ -397,12 +434,38 @@ impl Settings {
             warning_seconds,
             force: self.force.checked(),
             without_login: self.unattended.checked(),
+            schedule,
         };
         if !config.valid() {
             return Err("Время предупреждения должно быть не больше времени бездействия.");
         }
         Ok(Request::SetConfig(config, self.autorun.checked()))
     }
+}
+
+fn format_schedule(schedule: Schedule) -> String {
+    let [start, end] = schedule.minutes();
+    format!("{}–{}", format_clock_time(start), format_clock_time(end))
+}
+
+fn format_clock_time(minute: u32) -> String {
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+fn parse_clock_time(input: &str) -> Option<u32> {
+    let (hour, minute) = input.trim().split_once(':')?;
+    if !(1..=2).contains(&hour.len())
+        || minute.len() != 2
+        || !hour
+            .bytes()
+            .chain(minute.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: u32 = hour.parse().ok()?;
+    let minute: u32 = minute.parse().ok()?;
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
 }
 
 fn minutes(input: &str) -> Option<u32> {
@@ -424,5 +487,47 @@ mod tests {
         assert_eq!(minutes("0.5"), Some(30));
         assert_eq!(minutes("NaN"), None);
         assert_eq!(minutes("10081"), None);
+    }
+
+    #[test]
+    fn parses_monitoring_hours_and_formats_the_overnight_window() {
+        assert_eq!(parse_clock_time("22:00"), Some(1320));
+        assert_eq!(parse_clock_time(" 7:00 "), Some(420));
+        assert_eq!(parse_clock_time("23:59"), Some(1439));
+        for invalid in ["", "24:00", "07:60", "07:0", "+7:00", "0700", "7:00:00"] {
+            assert_eq!(parse_clock_time(invalid), None);
+        }
+        assert_eq!(format_schedule(Schedule::default()), "22:00–07:00");
+    }
+
+    #[test]
+    fn settings_window_loads_and_saves_monitoring_hours() -> io::Result<()> {
+        struct SettingsProbe;
+        impl App for SettingsProbe {
+            fn event(&mut self, window: Window, event: Event) -> io::Result<()> {
+                if matches!(event, Event::Init) {
+                    let mut settings = Settings::new(window)?;
+                    let config = Config {
+                        schedule: Schedule::new(12 * 60, 13 * 60).unwrap(),
+                        ..Config::default()
+                    };
+                    settings.load(config, true)?;
+                    assert_eq!(settings.start.text(), "12:00");
+                    assert_eq!(settings.end.text(), "13:00");
+                    assert_eq!(settings.request(), Ok(Request::SetConfig(config, true)));
+                    settings.end.set_text("12:00")?;
+                    assert!(settings.request().is_err());
+                    settings.start.set_text("22:15")?;
+                    let config = Config {
+                        schedule: Schedule::new(22 * 60 + 15, 12 * 60).unwrap(),
+                        ..config
+                    };
+                    assert_eq!(settings.request(), Ok(Request::SetConfig(config, true)));
+                    window.quit();
+                }
+                Ok(())
+            }
+        }
+        gui::run("IdleOff.SettingsTest", "IdleOff test", &mut SettingsProbe)
     }
 }

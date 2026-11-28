@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "idleoff-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "idleoff-common",
  "idleoff-winapi",
@@ -12,11 +12,11 @@ dependencies = [
 
 [[package]]
 name = "idleoff-common"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "idleoff-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "idleoff-common",
  "idleoff-winapi",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "idleoff-tray"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "idleoff-common",
  "idleoff-winapi",
@@ -32,4 +32,4 @@ dependencies = [
 
 [[package]]
 name = "idleoff-winapi"
-version = "0.1.0"
+version = "0.2.0"

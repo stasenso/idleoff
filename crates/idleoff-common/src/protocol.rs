@@ -1,10 +1,10 @@
-use crate::config::Config;
+use crate::config::{Config, Schedule};
 use std::io::{self, Read, Write};
 
 pub const PIPE: &str = r"\\.\pipe\IdleOff";
 pub const SERVICE: &str = "IdleOffService";
 pub const LEGACY_SERVICE: &str = "IdleOff";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const RESPONSE: u16 = 0x8000;
 const HEADER: usize = 12;
 const MAX_BODY: usize = 32;
@@ -57,6 +57,7 @@ pub enum Mode {
     Waiting,
     Warning,
     ShuttingDown,
+    OutsideSchedule,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +67,7 @@ pub struct Status {
     pub remaining_seconds: Option<u32>,
     pub enabled: bool,
     pub dry_run: bool,
+    pub schedule: Schedule,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,8 +105,8 @@ fn boolean(n: u32) -> io::Result<bool> {
 
 fn decode_config(body: &[u8]) -> io::Result<(Config, bool)> {
     let config =
-        Config::from_words([word(body, 0), word(body, 4), word(body, 8)]).ok_or_else(invalid)?;
-    Ok((config, boolean(word(body, 12))?))
+        Config::from_words(std::array::from_fn(|i| word(body, i * 4))).ok_or_else(invalid)?;
+    Ok((config, boolean(word(body, 20))?))
 }
 
 fn encode_words(body: &mut [u8], words: &[u32]) {
@@ -115,7 +117,7 @@ fn encode_words(body: &mut [u8], words: &[u32]) {
 
 fn encode_config(body: &mut [u8], config: Config, autorun: bool) {
     encode_words(body, &config.words());
-    encode_words(&mut body[12..], &[autorun.into()]);
+    encode_words(&mut body[20..], &[autorun.into()]);
 }
 
 fn read_frame(reader: &mut impl Read, response: bool) -> io::Result<(u16, [u8; MAX_BODY], usize)> {
@@ -164,7 +166,7 @@ impl Request {
         let request = match (code, size) {
             (1, 0) => Self::GetStatus,
             (2, 0) => Self::GetConfig,
-            (3, 16) => {
+            (3, 24) => {
                 let (config, autorun) = decode_config(&body)?;
                 Self::SetConfig(config, autorun)
             }
@@ -191,7 +193,7 @@ impl Request {
         let size = match self {
             Self::SetConfig(config, autorun) => {
                 encode_config(&mut body, config, autorun);
-                16
+                24
             }
             Self::SetEnabled(enabled) => {
                 encode_words(&mut body, &[enabled.into()]);
@@ -240,7 +242,7 @@ impl Reply {
             }));
         }
         match (command, size) {
-            (Command::GetStatus | Command::ReportActivity, 20) => Ok(Self::Status(Status {
+            (Command::GetStatus | Command::ReportActivity, 28) => Ok(Self::Status(Status {
                 mode: match word(&body, 4) {
                     0 => Mode::Active,
                     1 => Mode::Disabled,
@@ -248,6 +250,7 @@ impl Reply {
                     3 => Mode::Waiting,
                     4 => Mode::Warning,
                     5 => Mode::ShuttingDown,
+                    6 => Mode::OutsideSchedule,
                     _ => return Err(invalid()),
                 },
                 idle_seconds: optional(word(&body, 8)),
@@ -257,8 +260,9 @@ impl Reply {
                     _ => return Err(invalid()),
                 },
                 dry_run: word(&body, 16) & 2 != 0,
+                schedule: Schedule::new(word(&body, 20), word(&body, 24)).ok_or_else(invalid)?,
             })),
-            (Command::GetConfig, 20) => {
+            (Command::GetConfig, 28) => {
                 let (config, autorun) = decode_config(&body[4..])?;
                 Ok(Self::Config(config, autorun))
             }
@@ -280,9 +284,10 @@ impl Reply {
             }
             Self::Config(config, autorun) => {
                 encode_config(&mut body[4..], config, autorun);
-                20
+                28
             }
             Self::Status(status) => {
+                let [start, end] = status.schedule.minutes();
                 encode_words(
                     &mut body[4..],
                     &[
@@ -290,9 +295,11 @@ impl Reply {
                         status.idle_seconds.unwrap_or(u32::MAX),
                         status.remaining_seconds.unwrap_or(u32::MAX),
                         u32::from(status.enabled) | (u32::from(status.dry_run) << 1),
+                        start,
+                        end,
                     ],
                 );
-                20
+                28
             }
         };
         write_frame(writer, command as u16 | RESPONSE, &body[..size])
@@ -326,12 +333,25 @@ mod tests {
             request.write(&mut wire).unwrap();
             assert_eq!(Request::read(&mut wire.as_slice()).unwrap(), request);
         }
+        let config = Config {
+            schedule: Schedule::new(60, 120).unwrap(),
+            ..Config::default()
+        };
+        let config_reply = Reply::Config(config, false);
+        let mut wire = Vec::new();
+        config_reply.write(&mut wire, Command::GetConfig).unwrap();
+        assert_eq!(
+            Reply::read(&mut wire.as_slice(), Command::GetConfig).unwrap(),
+            config_reply
+        );
+
         let status = Reply::Status(Status {
-            mode: Mode::Warning,
-            idle_seconds: Some(30),
+            mode: Mode::OutsideSchedule,
+            idle_seconds: None,
             remaining_seconds: None,
             enabled: true,
             dry_run: true,
+            schedule: config.schedule,
         });
         let mut wire = Vec::new();
         status.write(&mut wire, Command::GetStatus).unwrap();
@@ -346,11 +366,18 @@ mod tests {
     fn rejects_bad_frames() {
         let mut wire = Vec::new();
         Request::SetEnabled(true).write(&mut wire).unwrap();
-        for (offset, byte) in [(0, 0), (4, 2), (6, 99), (7, 128), (8, 33), (12, 2)] {
+        for (offset, byte) in [(0, 0), (4, 1), (6, 99), (7, 128), (8, 33), (12, 2)] {
             let mut bad = wire.clone();
             bad[offset] = byte;
             assert!(Request::read(&mut bad.as_slice()).is_err());
         }
         assert!(Request::read(&mut &wire[..wire.len() - 1]).is_err());
+
+        wire.clear();
+        Request::SetConfig(Config::default(), false)
+            .write(&mut wire)
+            .unwrap();
+        wire[28..32].copy_from_slice(&1440u32.to_le_bytes());
+        assert!(Request::read(&mut wire.as_slice()).is_err());
     }
 }

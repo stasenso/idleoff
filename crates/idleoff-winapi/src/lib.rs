@@ -9,4 +9,5 @@ pub mod registry;
 pub mod security;
 pub mod service;
 pub mod session;
+pub mod timezone;
 mod types;

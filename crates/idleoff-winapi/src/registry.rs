@@ -79,7 +79,20 @@ impl Key {
 
     pub fn binary<const N: usize>(&self, name: &str) -> io::Result<Option<[u8; N]>> {
         let mut value = [0; N];
-        let mut size = N as u32;
+        match self.read_binary(name, &mut value)? {
+            Some(size) if size == N => Ok(Some(value)),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid registry value size",
+            )),
+            None => Ok(None),
+        }
+    }
+
+    pub fn read_binary(&self, name: &str, value: &mut [u8]) -> io::Result<Option<usize>> {
+        let mut size = u32::try_from(value.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "registry buffer is too large")
+        })?;
         let mut kind = 0;
         match unsafe {
             RegQueryValueExW(
@@ -91,7 +104,7 @@ impl Key {
                 &mut size,
             )
         } {
-            0 if kind == 3 && size as usize == N => Ok(Some(value)),
+            0 if kind == 3 && size as usize <= value.len() => Ok(Some(size as usize)),
             0 | 234 => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid registry value",
