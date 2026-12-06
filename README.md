@@ -44,6 +44,15 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\build-ms
 
 Скрипт берёт версию из метаданных Cargo, собирает Release с CRT, скомпонованной статически, и выводит путь к `target\installer\IdleOff-X.Y.Z-x64.msi`. Версия должна иметь три числовых поля в пределах `255.255.65535`. Для обычной сборки Cargo достаточно Rust и MSVC. Для установки и работы IdleOff на целевой системе достаточно MSI и штатных компонентов Windows 10/11 x64.
 
+### Автоматические релизы MSI
+
+Отправьте в Gitea тег `vX.Y.Z` на коммит с соответствующей версией Cargo и файлами workflow. Gitea запускает `.gitea/workflows/release.yml`, а после синхронизации тега зеркало GitHub запускает `.github/workflows/release.yml`. Каждая площадка выполняет тесты, собирает MSI и прикрепляет его к своему релизу. [Зеркалирование Gitea](https://docs.gitea.com/1.26/usage/repository/repo-mirror/)
+
+- Для Gitea зарегистрируйте Windows-раннер с меткой `windows:host`. В учётной записи раннера должны быть доступны Git, Node.js 24, PowerShell 7, Rust с целью `x86_64-pc-windows-msvc`, MSVC и Windows SDK, .NET SDK 8, WiX и расширения из инструкции выше. У встроенного токена задания должно быть разрешение на запись в Releases. [Настройка раннера](https://docs.gitea.com/runner/) · [Разрешения токена](https://docs.gitea.com/1.26/usage/actions/token-permissions/)
+- GitHub использует раннер `windows-2025` и встроенный токен с разрешением `contents: write`. На зеркале должны быть включены Actions. Учётные данные зеркала должны позволять синхронизировать `.github/workflows/` и теги. [Настройки GitHub Actions](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)
+
+Отдельные сборки MSI получают разные коды продукта. Для ремонта используйте пакет с той площадки, откуда его скачали для установки.
+
 ## Установка и обновление
 
 Откройте MSI и подтвердите запрос UAC. Пакет устанавливает IdleOff для всех пользователей, регистрирует и запускает автоматическую службу `IdleOffService` от имени LocalSystem. Служба запускает агент и, при включённом автозапуске интерфейса, трей в пользовательском сеансе. Трей также можно запустить через ярлык IdleOff в меню «Пуск».

@@ -1,0 +1,66 @@
+name: Release MSI
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-msi-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up WiX
+        shell: pwsh
+        run: |
+          $wixDir = Join-Path $env:RUNNER_TEMP 'idleoff-wix'
+          dotnet tool install wix --tool-path $wixDir --version 4.0.4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $wix = Join-Path $wixDir 'wix.exe'
+          & $wix extension add --global WixToolset.UI.wixext/4.0.4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $wix extension add --global WixToolset.Util.wixext/4.0.4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $wixDir >> $env:GITHUB_PATH
+
+      - name: Test and build MSI
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/build-msi.ps1 -ReleaseTag $env:GITHUB_REF_NAME
+          exit $LASTEXITCODE
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $msi = Get-Item -LiteralPath "target/installer/IdleOff-$($tag.Substring(1))-x64.msi"
+          $release = gh release view $tag --json assets,isDraft 2>$null
+          if ($LASTEXITCODE) {
+              gh release create $tag $msi.FullName --verify-tag --generate-notes
+              exit $LASTEXITCODE
+          }
+
+          $release = $release | ConvertFrom-Json
+          if (-not ($release.assets | Where-Object name -CEQ $msi.Name)) {
+              gh release upload $tag $msi.FullName
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          if ($release.isDraft) {
+              gh release edit $tag --draft=false
+              exit $LASTEXITCODE
+          }

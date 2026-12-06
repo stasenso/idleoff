@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([string]$ReleaseTag)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -66,6 +66,9 @@ try {
         throw 'The packages must share an MSI-compatible X.Y.Z version (maximum 255.255.65535).'
     }
     $version = $versions[0]
+    if ($PSBoundParameters.ContainsKey('ReleaseTag') -and $ReleaseTag -cne "v$version") {
+        throw "Release tag '$ReleaseTag' does not match Cargo version 'v$version'."
+    }
 
     # Preserve caller flags and place the static CRT setting last for the MSI build.
     $separator = [char]0x1f
