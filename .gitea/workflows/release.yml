@@ -18,7 +18,7 @@ jobs:
           persist-credentials: false
 
       - name: Test and build MSI
-        shell: pwsh
+        shell: powershell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File {0}
         run: |
           cargo test --workspace --locked
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -26,7 +26,9 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Publish Gitea release
-        shell: pwsh
+        shell: powershell -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File {0}
         env:
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
-        run: ./scripts/publish-gitea-msi.ps1
+        run: |
+          node ./scripts/publish-gitea-msi.mjs
+          exit $LASTEXITCODE
