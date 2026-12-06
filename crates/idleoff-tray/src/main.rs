@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod updates;
+
 use idleoff_common::{
     config::{Config, Schedule, MAX_IDLE_SECONDS},
     protocol::{Failure, Mode, Pause, Reply, Request, Status, LEGACY_SERVICE, PIPE, SERVICE},
@@ -19,6 +21,8 @@ const SETTINGS: u16 = 15;
 const ABOUT: u16 = 16;
 const EXIT: u16 = 17;
 const CANCEL_SHUTDOWN: u16 = 18;
+const UPDATE_CHECK: u16 = 19;
+const UPDATE_AUTO: u16 = 20;
 
 fn main() {
     if let Err(error) = start() {
@@ -35,6 +39,7 @@ fn start() -> io::Result<()> {
         status: None,
         icon: None,
         settings: None,
+        updates: updates::Updates::new(),
     };
     gui::run("IdleOff.Tray", "Настройки IdleOff", &mut app)
 }
@@ -44,6 +49,7 @@ struct Tray {
     status: Option<Status>,
     icon: Option<TrayIcon>,
     settings: Option<Settings>,
+    updates: updates::Updates,
 }
 
 impl Tray {
@@ -128,6 +134,20 @@ impl Tray {
         }
         menu.separator()?;
         menu.item(SETTINGS, "Настройки…", running, false)?;
+        if self.updates.available() {
+            menu.item(
+                UPDATE_CHECK,
+                "Проверить обновления…",
+                !self.updates.busy(),
+                false,
+            )?;
+            menu.item(
+                UPDATE_AUTO,
+                "Автоматически проверять обновления",
+                true,
+                self.updates.automatic(),
+            )?;
+        }
         menu.item(ABOUT, "О программе", true, false)?;
         menu.item(EXIT, "Закрыть интерфейс", true, false)?;
         let choice = menu.show(window, x, y)?;
@@ -151,6 +171,8 @@ impl Tray {
                 self.modify(window, Request::CancelShutdown);
             }
             SETTINGS => self.show_settings(window)?,
+            UPDATE_CHECK => self.updates.check(window, true),
+            UPDATE_AUTO => self.updates.toggle(window),
             ABOUT => window.message(
                 "О программе IdleOff",
                 concat!(
@@ -225,7 +247,10 @@ impl App for Tray {
                 window.timer(2_000)?;
                 self.refresh(window);
             }
-            Event::Tick => self.refresh(window),
+            Event::Tick => {
+                self.refresh(window);
+                self.updates.tick(window);
+            }
             Event::Dpi { x, y } => {
                 if let Some(settings) = &mut self.settings {
                     settings.layout(window, Some((x, y)))?;

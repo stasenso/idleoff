@@ -2,6 +2,8 @@
 
 pub mod eventlog;
 pub mod gui;
+pub mod http;
+pub mod msi;
 pub mod pipe;
 pub mod power;
 pub mod process;

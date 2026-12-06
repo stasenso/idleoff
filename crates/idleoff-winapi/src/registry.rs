@@ -2,6 +2,7 @@ use crate::types::*;
 use std::{io, mem, ptr};
 
 const HKLM: Raw = 0x80000002u32 as i32 as isize as Raw;
+const HKCU: Raw = 0x80000001u32 as i32 as isize as Raw;
 const WOW64_64: u32 = 0x0100;
 
 #[link(name = "advapi32")]
@@ -47,16 +48,32 @@ extern "system" {
 pub struct Key(Raw);
 impl Key {
     pub fn open(path: &str) -> io::Result<Self> {
+        Self::open_under(HKLM, path)
+    }
+
+    pub fn open_user(path: &str) -> io::Result<Self> {
+        Self::open_under(HKCU, path)
+    }
+
+    fn open_under(root: Raw, path: &str) -> io::Result<Self> {
         let mut key = ptr::null_mut();
-        code(unsafe { RegOpenKeyExW(HKLM, wide(path).as_ptr(), 0, WOW64_64 | 1, &mut key) })?;
+        code(unsafe { RegOpenKeyExW(root, wide(path).as_ptr(), 0, WOW64_64 | 1, &mut key) })?;
         Ok(Self(key))
     }
 
     pub fn create(path: &str, volatile: bool) -> io::Result<Self> {
+        Self::create_under(HKLM, path, volatile)
+    }
+
+    pub fn create_user(path: &str) -> io::Result<Self> {
+        Self::create_under(HKCU, path, false)
+    }
+
+    fn create_under(root: Raw, path: &str, volatile: bool) -> io::Result<Self> {
         let mut key = ptr::null_mut();
         code(unsafe {
             RegCreateKeyExW(
-                HKLM,
+                root,
                 wide(path).as_ptr(),
                 0,
                 ptr::null_mut(),

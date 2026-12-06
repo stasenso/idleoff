@@ -544,6 +544,15 @@ impl Window {
         }
     }
 
+    pub fn confirm(self, title: &str, text: &str) -> bool {
+        // Yes/No, with No as the default button.
+        (unsafe { MessageBoxW(self.0, wide(text).as_ptr(), wide(title).as_ptr(), 0x10124) }) == 6
+    }
+
+    pub fn install_msi(self, path: &std::path::Path) -> io::Result<()> {
+        crate::msi::install(self.0, path)
+    }
+
     pub fn control(self, kind: ControlType, text: &str, id: u16) -> io::Result<Control> {
         let (class, extra, style) = match kind {
             ControlType::Label => ("STATIC", 0, 0),
