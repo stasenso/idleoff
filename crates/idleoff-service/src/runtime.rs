@@ -127,6 +127,7 @@ fn serve(connection: &mut pipe::Connection<'_>, events: &mpsc::Sender<Event>) {
 
 struct Agent {
     child: process::Child,
+    _job: process::Job,
     started: u64,
     reported: bool,
 }
@@ -146,7 +147,6 @@ struct Runtime {
     agents: BTreeMap<u32, Session>,
     agent_path: PathBuf,
     tray_path: PathBuf,
-    job: process::Job,
     blocked: Option<Blocked>,
     next_inventory: u64,
     next_maintenance: u64,
@@ -180,9 +180,8 @@ fn run(status: service::StatusHandle) -> io::Result<()> {
         .inspect_err(|error| runtime.error("report SCM stopping", error));
     runtime.stop_pending(power::tick_count());
     drop(pipes);
-    // Closing the job also cleans up after a crash or abrupt service termination.
-    let Runtime { log, job, .. } = runtime;
-    drop(job);
+    let Runtime { log, agents, .. } = runtime;
+    drop(agents);
     log.info("Service stopped");
     stopping
 }
@@ -222,11 +221,10 @@ impl Runtime {
                 awake,
                 pause,
                 directory,
-                process::Job::kill_on_close()?,
                 TimeZone::current()?,
             ))
         })();
-        let (store, settings, now, awake, pause, directory, job, time_zone) =
+        let (store, settings, now, awake, pause, directory, time_zone) =
             setup.inspect_err(|error| {
                 log.error(&format!("Service initialization failed: {error}"));
             })?;
@@ -238,7 +236,6 @@ impl Runtime {
             agents: BTreeMap::new(),
             agent_path: directory.join("idleoff-agent.exe"),
             tray_path: directory.join("idleoff-tray.exe"),
-            job,
             blocked: None,
             next_inventory: now,
             next_maintenance: now,
@@ -470,14 +467,18 @@ impl Runtime {
                 && now >= entry.retry_at
                 && self.monitor.in_window(power::tick_count())
             {
-                match process::launch(id, &self.agent_path, Some(&self.job)) {
-                    Ok(child) => {
-                        entry.agent = Some(Agent {
-                            child,
-                            started: power::tick_count(),
-                            reported: false,
-                        })
-                    }
+                // Windows binds a job to the session of its first assigned process.
+                let agent = process::Job::kill_on_close().and_then(|job| {
+                    let child = process::launch(id, &self.agent_path, Some(&job))?;
+                    Ok(Agent {
+                        child,
+                        _job: job,
+                        started: power::tick_count(),
+                        reported: false,
+                    })
+                });
+                match agent {
+                    Ok(agent) => entry.agent = Some(agent),
                     Err(error) => {
                         self.log
                             .error(&format!("Start agent in session {id}: {error}"));
